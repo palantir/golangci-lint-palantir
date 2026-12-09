@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/golangci/golangci-lint/v2 v2.16.0
-	golang.org/x/mod v0.43.0
+	golang.org/x/mod v0.44.0
 )
 
 require (
