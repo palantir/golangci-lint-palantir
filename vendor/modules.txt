@@ -79,8 +79,8 @@ github.com/MirrexOne/unqueryvet
 github.com/MirrexOne/unqueryvet/internal/analyzer
 github.com/MirrexOne/unqueryvet/internal/analyzer/sqlbuilders
 github.com/MirrexOne/unqueryvet/pkg/config
-# github.com/OpenPeeDeeP/depguard/v2 v2.2.1
-## explicit; go 1.23.0
+# github.com/OpenPeeDeeP/depguard/v2 v2.3.0
+## explicit; go 1.26.0
 github.com/OpenPeeDeeP/depguard/v2
 github.com/OpenPeeDeeP/depguard/v2/internal/utils
 # github.com/alecthomas/chroma/v2 v2.27.0
@@ -246,7 +246,7 @@ github.com/fsnotify/fsnotify/internal
 # github.com/fzipp/gocyclo v0.6.0
 ## explicit; go 1.18
 github.com/fzipp/gocyclo
-# github.com/ghostiam/protogetter v1.0.1
+# github.com/ghostiam/protogetter v1.0.2
 ## explicit; go 1.26.0
 github.com/ghostiam/protogetter
 # github.com/go-critic/go-critic v0.15.0
@@ -284,16 +284,11 @@ github.com/go-viper/mapstructure/v2/internal/errors
 # github.com/go-xmlfmt/xmlfmt v1.1.3
 ## explicit
 github.com/go-xmlfmt/xmlfmt
-# github.com/gobwas/glob v0.2.3
-## explicit
+# github.com/gobwas/glob v1.0.0
+## explicit; go 1.22.0
 github.com/gobwas/glob
-github.com/gobwas/glob/compiler
-github.com/gobwas/glob/match
+github.com/gobwas/glob/internal/debug
 github.com/gobwas/glob/syntax
-github.com/gobwas/glob/syntax/ast
-github.com/gobwas/glob/syntax/lexer
-github.com/gobwas/glob/util/runes
-github.com/gobwas/glob/util/strings
 # github.com/godoc-lint/godoc-lint v0.11.4
 ## explicit; go 1.26.0
 github.com/godoc-lint/godoc-lint/pkg/analysis
@@ -318,9 +313,6 @@ github.com/gofrs/flock
 # github.com/golangci/asciicheck v0.5.0
 ## explicit; go 1.23.0
 github.com/golangci/asciicheck
-# github.com/golangci/canonicalheader v0.0.0-20260928145534-e18e5c5a078f
-## explicit; go 1.26.0
-github.com/golangci/canonicalheader
 # github.com/golangci/dupl v0.0.0-20260401084720-c99c5cf5c202
 ## explicit; go 1.22.0
 github.com/golangci/dupl/job
@@ -336,7 +328,7 @@ github.com/golangci/go-printf-func-name/pkg/analyzer
 ## explicit; go 1.26.0
 github.com/golangci/gofmt
 github.com/golangci/gofmt/internal
-# github.com/golangci/golangci-lint/v2 v2.15.0
+# github.com/golangci/golangci-lint/v2 v2.16.0
 ## explicit; go 1.26.0
 github.com/golangci/golangci-lint/v2/internal/cache
 github.com/golangci/golangci-lint/v2/internal/errorutil
@@ -598,6 +590,9 @@ github.com/kulti/thelper/pkg/analyzer
 # github.com/kunwardeep/paralleltest v1.0.16
 ## explicit; go 1.23.0
 github.com/kunwardeep/paralleltest/pkg/paralleltest
+# github.com/lasiar/canonicalheader v1.1.3
+## explicit; go 1.26.0
+github.com/lasiar/canonicalheader
 # github.com/ldez/exptostd v0.4.5
 ## explicit; go 1.24.0
 github.com/ldez/exptostd
