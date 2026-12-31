@@ -25,6 +25,7 @@ import (
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 // UnusedParams returns a list of human-readable issues that point out unused
@@ -211,6 +212,7 @@ func (c *Checker) Check() ([]Issue, error) {
 
 	wantPkg := make(map[*types.Package]*packages.Package)
 	genFiles := make(map[string]bool)
+	forwardedCalls := make(map[token.Pos]bool) // fn(someFunc()) with multiple results
 	for _, pkg := range c.pkgs {
 		wantPkg[pkg.Types] = pkg
 		for _, f := range pkg.Syntax {
@@ -234,6 +236,11 @@ func (c *Checker) Check() ([]Issue, error) {
 					c.requireMethods(valTyp, iface)
 				case *ast.CallExpr:
 					c.callByPos[node.Lparen] = node
+					if len(node.Args) == 1 {
+						if _, ok := pkg.TypesInfo.TypeOf(node.Args[0]).(*types.Tuple); ok {
+							forwardedCalls[node.Lparen] = true
+						}
+					}
 				// ssa.Function.Pos returns the declaring
 				// FuncLit.Type.Func or the position of the
 				// FuncDecl.Name.
@@ -293,11 +300,10 @@ func (c *Checker) Check() ([]Issue, error) {
 				if instr, ok := instr.(ssa.CallInstruction); ok {
 					if fn := findFunction(freeVars, instr.Common().Value); fn != nil {
 						c.localCallSites[fn] = append(c.localCallSites[fn], instr)
-					}
-					fn := receivesExtractedArgs(freeVars, instr)
-					if fn != nil {
-						// fn(someFunc()) fixes params
-						c.paramsRequiredBy[fn] = "forwarded call"
+						if forwardedCalls[instr.Common().Pos()] {
+							// fn(someFunc()) fixes params
+							c.paramsRequiredBy[fn] = "forwarded call"
+						}
 					}
 					for _, arg := range instr.Common().Args {
 						if fn := findFunction(freeVars, arg); fn != nil {
@@ -791,12 +797,15 @@ resLoop:
 			continue
 		}
 		reason := "is unused"
-		constStr := c.alwaysReceivedConst(callSites, par, i)
-		if constStr != "" {
-			reason = fmt.Sprintf("always receives %s", constStr)
+		if str := c.alwaysReceivedConst(callSites, par, i); str != "" {
+			reason = "always receives " + str
 		} else if c.anyRealUse(par, i, pkg) {
-			c.debug("  skip - used somewhere in the func body\n")
-			continue
+			str := c.alwaysReceivedDerived(callSites, par, i, pkg)
+			if str == "" {
+				c.debug("  skip - used somewhere in the func body\n")
+				continue
+			}
+			reason = "always receives " + str
 		}
 		c.addIssue(fn, pkg, par.Pos(), "%s %s", par.Name(), reason)
 	}
@@ -878,13 +887,15 @@ func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.
 		return ""
 	}
 	if fn.Signature.Recv() != nil {
-		pos-- // paramArgs and go/ast's CallExpr.Args exclude the receiver
+		pos-- // go/ast's CallExpr.Args excludes the receiver
 	}
 	var seen *ssa.Const
 	seenOrig := ""
 	for _, site := range callSites {
 		call := site.Common()
-		cnst := constValue(paramArgs(call, fn)[pos])
+		// Skip any receiver, which a call via a bound method value does not have.
+		args := call.Args[len(call.Args)-fn.Signature.Params().Len():]
+		cnst := constValue(args[pos])
 		if cnst == nil {
 			return "" // not a constant
 		}
@@ -909,6 +920,121 @@ func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.
 		return fmt.Sprintf("%s (%s)", seenOrig, seenStr)
 	}
 	return seenStr
+}
+
+// alwaysReceivedDerived is like [Checker.alwaysReceivedConst], but for a value
+// derived in the same way from another parameter, such as x.Field or x.Getter()
+// alongside x. The result is in terms of the function's own parameters.
+//
+// Values derived from the receiver are ignored, as methods are often general
+// helpers which happen to be given one of the receiver's fields.
+func (c *Checker) alwaysReceivedDerived(callSites []ssa.CallInstruction, par *ssa.Parameter, pos int, pkg *packages.Package) string {
+	fn := par.Parent()
+	if len(callSites) < 4 || ast.IsExported(fn.Name()) {
+		return "" // see alwaysReceivedConst
+	}
+	params := fn.Params
+	if fn.Signature.Variadic() {
+		params = params[:len(params)-1]
+	}
+	if pos >= len(params) {
+		return "" // variadic
+	}
+	if fn.Signature.Recv() != nil {
+		params = params[1:]
+		pos-- // go/ast's CallExpr.Args excludes the receiver
+	}
+fromLoop:
+	for fromPos, from := range params {
+		if len(*from.Referrers()) == 0 {
+			continue // reported as unused
+		}
+		seen := ""
+		for _, site := range callSites {
+			if _, ok := site.(*ssa.Call); !ok {
+				// Go and defer statements evaluate the arguments early,
+				// so the func body may no longer see the same value.
+				return ""
+			}
+			call := c.callByPos[site.Common().Pos()]
+			if call == nil {
+				return "" // synthetic wrapper
+			}
+			fromArg := call.Args[fromPos]
+			if !repeatable(fromArg) {
+				continue fromLoop // fn(newFoo(), newFoo().Field)
+			}
+			expr := c.derive(call.Args[pos], fromArg, from, pkg.TypesInfo)
+			if expr == "_" || expr == from.Name() || (seen != "" && expr != seen) {
+				continue fromLoop
+			}
+			seen = expr
+		}
+		// The expression may not be valid in the func, such as if it receives
+		// x as an interface, or if the caller used one of its local types.
+		body := c.funcBodyByPos[fn.Pos()]
+		tv, err := types.Eval(c.prog.Fset, pkg.Types, body.Pos(), seen)
+		if err == nil && types.AssignableTo(tv.Type, par.Type()) {
+			return seen
+		}
+	}
+	return ""
+}
+
+// derive translates a call's argument to be in terms of the parameter from, which
+// receives fromArg in the same call. Any part which cannot be derived from it is
+// replaced by a blank identifier, so that the result is not a valid expression.
+func (c *Checker) derive(arg, fromArg ast.Expr, from *ssa.Parameter, info *types.Info) string {
+	arg = ast.Unparen(arg)
+	if types.ExprString(arg) == types.ExprString(fromArg) {
+		return from.Name()
+	}
+	// Without a pointer, addresses and methods may refer to the parameter's copy.
+	_, isPtr := from.Type().Underlying().(*types.Pointer)
+
+	switch arg := arg.(type) {
+	case *ast.SelectorExpr:
+		if _, ok := info.Uses[arg.Sel].(*types.Func); ok && !isPtr {
+			break
+		}
+		return c.derive(arg.X, fromArg, from, info) + "." + arg.Sel.Name
+	case *ast.UnaryExpr:
+		x := c.derive(arg.X, fromArg, from, info)
+		if arg.Op == token.AND && isPtr && x != from.Name() {
+			return "&" + x
+		}
+	case *ast.CallExpr:
+		if info.Types[arg.Fun].IsType() {
+			x := c.derive(arg.Args[0], fromArg, from, info)
+			return types.ExprString(arg.Fun) + "(" + x + ")"
+		}
+		callee := typeutil.StaticCallee(info, arg)
+		if callee != nil && len(arg.Args) == 0 && isGetter(c.funcBodyByPos[callee.Pos()]) {
+			return c.derive(arg.Fun, fromArg, from, info) + "()"
+		}
+	}
+	return "_"
+}
+
+// isGetter reports whether a func's body, if known, only returns a simple value.
+func isGetter(body *ast.BlockStmt) bool {
+	if body == nil || len(body.List) != 1 {
+		return false
+	}
+	ret, ok := body.List[0].(*ast.ReturnStmt)
+	return ok && repeatable(ret)
+}
+
+// repeatable reports whether evaluating the expressions in a node twice in a row
+// does the same as evaluating them once. For simplicity, it ignores channel receives.
+func repeatable(node ast.Node) bool {
+	for node := range ast.Preorder(node) {
+		switch node.(type) {
+		case *ast.CallExpr, *ast.CompositeLit, *ast.FuncLit:
+			return false
+		}
+	}
+	return true
 }
 
 func constValue(value ssa.Value) *ssa.Const {
@@ -1143,35 +1269,6 @@ func (c *Checker) testFunc(fn *ssa.Function) bool {
 		strings.HasSuffix(c.prog.Fset.PositionFor(fn.Pos(), false).Filename, "_test.go")
 }
 
-// paramArgs returns the arguments of a call to fn, excluding any receiver,
-// which a call via a bound method value like "f := x.Method" does not have.
-func paramArgs(call *ssa.CallCommon, fn *ssa.Function) []ssa.Value {
-	if fn.Signature.Recv() != nil && len(call.Args) > fn.Signature.Params().Len() {
-		return call.Args[1:]
-	}
-	return call.Args
-}
-
-// receivesExtractedArgs returns the statically called function, if its multiple
-// arguments were all received via another function call. That is, if a call to
-// function "foo" was of the form "foo(bar())". This often means that the
-// parameters in "foo" are difficult to remove, even if unused.
-func receivesExtractedArgs(freeVars map[ssa.Value]*ssa.Function, call ssa.CallInstruction) *ssa.Function {
-	comm := call.Common()
-	callee := findFunction(freeVars, comm.Value)
-	if callee == nil {
-		return nil
-	}
-	if callee.Signature.Params().Len() < 2 {
-		// there aren't multiple parameters
-		return nil
-	}
-	if c := callExtract(call, paramArgs(comm, callee)); c != nil {
-		return callee
-	}
-	return nil
-}
-
 // returnValues returns the values of a return instruction. In a function with
 // deferred calls, go/ssa stores the results in local variables and loads them
 // again after the deferred calls run; see through those stores and loads so
@@ -1215,9 +1312,9 @@ func storedValue(block *ssa.BasicBlock, val ssa.Value) ssa.Value {
 	return stored
 }
 
-// callExtract returns the call instruction fn(...) if it is used directly as
-// arguments to the parent instruction, such as fn2(fn(...)) or return fn(...).
-func callExtract(parent ssa.Instruction, values []ssa.Value) *ssa.Call {
+// callExtract returns the call instruction fn(...) if its results are directly
+// the values of a return instruction, such as return fn(...).
+func callExtract(ret *ssa.Return, values []ssa.Value) *ssa.Call {
 	if len(values) == 1 {
 		if call, ok := values[0].(*ssa.Call); ok {
 			return call
@@ -1248,11 +1345,11 @@ func callExtract(parent ssa.Instruction, values []ssa.Value) *ssa.Call {
 	if prev.Call.Signature().Results().Len() != len(values) {
 		return nil // not extracting all the results
 	}
-	if prev.Pos() < parent.Pos() {
+	if prev.Pos() < ret.Pos() {
 		// Of the form:
 		//
 		//   a, b := fn()
-		//   fn2(a, b)
+		//   return a, b
 		return nil
 	}
 	return prev
