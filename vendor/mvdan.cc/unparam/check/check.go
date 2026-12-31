@@ -6,12 +6,11 @@
 package check
 
 import (
-	"bytes"
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/parser"
-	"go/printer"
 	"go/token"
 	"go/types"
 	"io"
@@ -19,7 +18,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -114,23 +112,15 @@ func (c *Checker) lines(args ...string) ([]string, error) {
 		return nil, err
 	}
 	lines := make([]string, 0, len(issues))
-	prevLine := ""
 	for _, issue := range issues {
 		fpos := prog.Fset.Position(issue.Pos()).String()
-		if strings.HasPrefix(fpos, c.wd+string(filepath.Separator)) {
-			fpos = fpos[len(c.wd)+1:]
-		}
-		line := fmt.Sprintf("%s: %s", fpos, issue.Message())
-		if line == prevLine {
-			// Deduplicate lines, since we may look at the same
-			// package multiple times if tests are involved.
-			// TODO: is there a better way to handle this?
-			continue
-		}
-		prevLine = line
+		fpos = strings.TrimPrefix(fpos, c.wd+string(filepath.Separator))
 		lines = append(lines, fmt.Sprintf("%s: %s", fpos, issue.Message()))
 	}
-	return lines, nil
+	// Deduplicate lines, since we may look at the same package multiple times
+	// if tests are involved.
+	// TODO: is there a better way to handle this?
+	return slices.Compact(lines), nil
 }
 
 // Issue identifies a found unused parameter.
@@ -164,13 +154,6 @@ func (c *Checker) debug(format string, a ...any) {
 	if c.debugLog != nil {
 		fmt.Fprintf(c.debugLog, format, a...)
 	}
-}
-
-// generatedDoc reports whether a comment text describes its file as being code
-// generated.
-func generatedDoc(text string) bool {
-	return strings.Contains(text, "Code generated") ||
-		strings.Contains(text, "DO NOT EDIT")
 }
 
 // linknameDoc reports whether a doc comment contains a go:linkname directive.
@@ -215,9 +198,18 @@ func (c *Checker) Check() ([]Issue, error) {
 	forwardedCalls := make(map[token.Pos]bool) // fn(someFunc()) with multiple results
 	for _, pkg := range c.pkgs {
 		wantPkg[pkg.Types] = pkg
+		for id, inst := range pkg.TypesInfo.Instances {
+			// fn[named] or typ[named], as the constraint may have methods
+			generic := pkg.TypesInfo.Uses[id].Type().(interface{ TypeParams() *types.TypeParamList })
+			for i := range inst.TypeArgs.Len() {
+				constraint := generic.TypeParams().At(i).Constraint()
+				c.requireMethods(inst.TypeArgs.At(i), constraint.Underlying().(*types.Interface))
+			}
+		}
 		for _, f := range pkg.Syntax {
-			if len(f.Comments) > 0 && generatedDoc(f.Comments[0].Text()) {
-				fname := c.prog.Fset.Position(f.Pos()).Filename
+			if ast.IsGenerated(f) {
+				// Ignore line directives, as generated files may have many.
+				fname := c.prog.Fset.PositionFor(f.Pos(), false).Filename
 				genFiles[fname] = true
 			}
 			ast.Inspect(f, func(node ast.Node) bool {
@@ -290,9 +282,11 @@ func (c *Checker) Check() ([]Issue, error) {
 	c.resultsRequiredBy = make(map[*ssa.Function]string)
 	c.localCallSites = make(map[*ssa.Function][]ssa.CallInstruction)
 	for curFunc := range allFuncs {
-		if strings.HasPrefix(curFunc.Synthetic, "wrapper for func") {
-			// Synthetic func wrappers are uninteresting, and can
-			// lead to false negatives.
+		if strings.HasPrefix(curFunc.Synthetic, "wrapper for func") || curFunc.Origin() != nil {
+			// Synthetic func wrappers and generic instances are
+			// uninteresting, and can lead to false negatives.
+			// Do not skip the wrappers for method expressions, as we do not
+			// support the extra receiver argument in calls to them.
 			continue
 		}
 		for _, b := range curFunc.Blocks {
@@ -416,20 +410,21 @@ func (c *Checker) Check() ([]Issue, error) {
 		} else if ast.IsExported(fn.Name()) {
 			continue // user doesn't want to change signatures here
 		}
-		fname := c.prog.Fset.Position(fn.Pos()).Filename
+		fname := c.prog.Fset.PositionFor(fn.Pos(), false).Filename
 		if genFiles[fname] {
 			continue // generated file
 		}
 
 		c.checkFunc(fn, pkg)
 	}
-	sort.Slice(c.issues, func(i, j int) bool {
-		p1 := c.prog.Fset.Position(c.issues[i].Pos())
-		p2 := c.prog.Fset.Position(c.issues[j].Pos())
-		if p1.Filename == p2.Filename {
-			return p1.Offset < p2.Offset
-		}
-		return p1.Filename < p2.Filename
+	slices.SortFunc(c.issues, func(a, b Issue) int {
+		p1 := c.prog.Fset.Position(a.Pos())
+		p2 := c.prog.Fset.Position(b.Pos())
+		return cmp.Or(
+			cmp.Compare(p1.Filename, p2.Filename),
+			cmp.Compare(p1.Offset, p2.Offset),
+			cmp.Compare(a.Message(), b.Message()),
+		)
 	})
 	return c.issues, nil
 }
@@ -610,23 +605,12 @@ func capturedFuncs(allFuncs map[*ssa.Function]bool) map[ssa.Value]*ssa.Function 
 func findFunction(freeVars map[ssa.Value]*ssa.Function, value ssa.Value) *ssa.Function {
 	switch value := value.(type) {
 	case *ssa.Function:
-		name := value.Name()
-		if strings.HasSuffix(name, "$thunk") || strings.HasSuffix(name, "$bound") {
-			// Method wrapper funcs contain a single block, which
-			// calls the function being wrapped, and returns. We
-			// want the function being wrapped.
-			for _, instr := range value.Blocks[0].Instrs {
-				call, ok := instr.(*ssa.Call)
-				if !ok {
-					continue
-				}
-				if callee := call.Call.StaticCallee(); callee != nil {
-					return callee
-				}
-			}
-			return nil // no static callee?
+		// Generic instances and method wrappers share the object of the
+		// declared func, which is the one we want.
+		if obj, ok := value.Object().(*types.Func); ok {
+			return value.Prog.FuncValue(obj.Origin())
 		}
-		return value
+		return value // e.g. a closure
 	case *ssa.MakeClosure:
 		// closure of a func
 		return findFunction(freeVars, value.Fn)
@@ -733,7 +717,7 @@ func (c *Checker) checkFunc(fn *ssa.Function, pkg *packages.Package) {
 	}
 
 resLoop:
-	for i := 0; i < results.Len(); i++ {
+	for i := range results.Len() {
 		if resultsBy != "" {
 			continue // we can't change the returns
 		}
@@ -843,9 +827,8 @@ func containsTypeParam(t types.Type) bool {
 	case *types.TypeParam, *types.Union:
 		return true
 	case *types.Struct:
-		nf := t.NumFields()
-		for i := range nf {
-			if containsTypeParam(t.Field(i).Type()) {
+		for field := range t.Fields() {
+			if containsTypeParam(field.Type()) {
 				return true
 			}
 		}
@@ -855,17 +838,6 @@ func containsTypeParam(t types.Type) bool {
 		return containsTypeParam(t.Underlying())
 	}
 	return false
-}
-
-// nodeStr stringifies a syntax tree node. It is only meant for simple nodes,
-// such as short value expressions.
-func nodeStr(node ast.Node) string {
-	var buf bytes.Buffer
-	fset := token.NewFileSet()
-	if err := printer.Fprint(&buf, fset, node); err != nil {
-		panic(err)
-	}
-	return buf.String()
 }
 
 // alwaysReceivedConst checks if a function parameter always receives the same
@@ -886,6 +858,10 @@ func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.
 		// we might not have all call sites for an exported func
 		return ""
 	}
+	if _, ok := types.Unalias(par.Type()).(*types.TypeParam); ok {
+		// the func body might not be able to use the constant as a T
+		return ""
+	}
 	if fn.Signature.Recv() != nil {
 		pos-- // go/ast's CallExpr.Args excludes the receiver
 	}
@@ -901,10 +877,8 @@ func (c *Checker) alwaysReceivedConst(callSites []ssa.CallInstruction, par *ssa.
 		}
 		origArg := ""
 		origCall := c.callByPos[call.Pos()]
-		if pos >= len(origCall.Args) {
-			// variadic parameter that wasn't given
-		} else {
-			origArg = nodeStr(origCall.Args[pos])
+		if pos < len(origCall.Args) { // false if a variadic parameter wasn't given
+			origArg = types.ExprString(origCall.Args[pos])
 		}
 		if seen == nil {
 			seen = cnst // first constant
@@ -1057,45 +1031,26 @@ func (c *Checker) anyRealUse(par *ssa.Parameter, pos int, pkg *packages.Package)
 		// way to tell they want to keep the parameter. SSA does not
 		// keep that kind of statement around.
 		body := c.funcBodyByPos[par.Parent().Pos()]
-		any := false
-		ast.Inspect(body, func(node ast.Node) bool {
-			if any {
-				return false
-			}
+		for node := range ast.Preorder(body) {
 			asgn, ok := node.(*ast.AssignStmt)
 			if !ok || asgn.Tok != token.ASSIGN || len(asgn.Lhs) != 1 || len(asgn.Rhs) != 1 {
-				return true
+				continue
 			}
 			if left, ok := asgn.Lhs[0].(*ast.Ident); !ok || left.Name != "_" {
+				continue
+			}
+			if right, ok := asgn.Rhs[0].(*ast.Ident); ok && pkg.TypesInfo.Uses[right] == par.Object() {
 				return true
 			}
-			if right, ok := asgn.Rhs[0].(*ast.Ident); ok {
-				obj := pkg.TypesInfo.Uses[right]
-				if obj != nil && obj.Pos() == par.Pos() {
-					any = true
-				}
-			}
-			return true
-		})
-		return any
+		}
+		return false
 	}
-refLoop:
 	for _, ref := range refs {
 		switch x := ref.(type) {
 		case *ssa.Call:
-			if x.Call.Value != par.Parent() {
-				return true // not a recursive call
+			if x.Call.Value != par.Parent() || x.Call.Args[pos] != par {
+				return true // not reused directly in a recursive call
 			}
-			for i, arg := range x.Call.Args {
-				if arg != par {
-					continue
-				}
-				if i == pos {
-					// reused directly in a recursive call
-					continue refLoop
-				}
-			}
-			return true
 		case *ssa.Store:
 			if insertedStore(x) {
 				continue // inserted by go/ssa, not from the code
@@ -1207,34 +1162,16 @@ func (c *Checker) declCounts(pkgDir, pkgName string) map[string]int {
 //
 // For example, for "function (*Foo) Bar()", recvPrefix will return "Foo.".
 func recvPrefix(recv *ast.FieldList) string {
-	if recv == nil {
+	if recv.NumFields() == 0 {
 		return ""
 	}
-	expr := recv.List[0].Type
-	for {
-		star, ok := expr.(*ast.StarExpr)
-		if !ok {
-			break
+	for node := range ast.Preorder(recv.List[0].Type) {
+		// The type's name comes first, before any type parameters.
+		if name, ok := node.(*ast.Ident); ok {
+			return name.Name + "."
 		}
-		expr = star.X
 	}
-
-	return identName(expr)
-}
-
-func identName(expr ast.Expr) string {
-	switch expr := expr.(type) {
-	case *ast.Ident:
-		return expr.Name + "."
-	case *ast.IndexExpr:
-		return identName(expr.X)
-	case *ast.ParenExpr:
-		return identName(expr.X)
-	case *ast.IndexListExpr:
-		return identName(expr.X)
-	default:
-		panic(fmt.Sprintf("unexpected receiver AST node: %T", expr))
-	}
+	return "" // invalid code in a file excluded from the build
 }
 
 // multipleImpls reports whether a function has multiple implementations in the
@@ -1303,13 +1240,12 @@ func storedValue(block *ssa.BasicBlock, val ssa.Value) ssa.Value {
 	if !ok {
 		return nil
 	}
-	var stored ssa.Value
-	for _, instr := range block.Instrs {
+	for _, instr := range slices.Backward(block.Instrs) {
 		if store, ok := instr.(*ssa.Store); ok && store.Addr == alloc {
-			stored = store.Val
+			return store.Val
 		}
 	}
-	return stored
+	return nil
 }
 
 // callExtract returns the call instruction fn(...) if its results are directly
