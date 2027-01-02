@@ -39,6 +39,9 @@ type Iterator[T ~string | ~[]byte] struct {
 	// choose this option, you are choosing to interpret non-UTF-8 data, caveat
 	// emptor.
 	AnsiEscapeSequences8Bit bool
+	// Kinds of ANSI control string known to have no terminator in the rest of
+	// data, see escapeLength. Must be cleared when rewinding pos or replacing data.
+	unterminated controlStrings
 }
 
 var (
@@ -64,15 +67,10 @@ func (iter *Iterator[T]) Next() bool {
 	iter.start = iter.pos
 
 	b := iter.data[iter.pos]
-	if iter.AnsiEscapeSequences && b == esc {
-		if a := ansiEscapeLength(iter.data[iter.pos:]); a > 0 {
-			iter.pos += a
-			return true
-		}
-	}
-	if iter.AnsiEscapeSequences8Bit && b >= 0x80 && b <= 0x9F {
-		if a := ansiEscapeLength8Bit(iter.data[iter.pos:]); a > 0 {
-			iter.pos += a
+	// Only these bytes can start an ANSI escape sequence. escapeLength checks the options.
+	if b == esc || (b >= 0x80 && b <= 0x9F) {
+		if n := iter.escapeLength(); n > 0 {
+			iter.pos += n
 			return true
 		}
 	}
@@ -120,13 +118,13 @@ func (iter *Iterator[T]) End() int {
 func (iter *Iterator[T]) Reset() {
 	iter.start = 0
 	iter.pos = 0
+	iter.unterminated = 0
 }
 
 // SetText sets the data for the iterator to operate on, and resets all state.
 func (iter *Iterator[T]) SetText(data T) {
 	iter.data = data
-	iter.start = 0
-	iter.pos = 0
+	iter.Reset()
 }
 
 // First returns the first grapheme cluster without advancing the iterator.
@@ -137,8 +135,7 @@ func (iter *Iterator[T]) First() T {
 
 	// Use a copy to leverage Next()'s ASCII optimization
 	cp := *iter
-	cp.pos = 0
-	cp.start = 0
+	cp.Reset()
 	cp.Next()
 	return cp.Value()
 }
